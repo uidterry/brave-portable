@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.101.63-124 (2026/12/10)
+
+* Brave 1.101.63
+* Sync with portapps/brave-portable upstream (Portapps 3.19.0, `go:embed`, default browser registration & external URL forwarding)
+* Fix CI build workflow (`portapps/.github` v1.4.1)
+
 ## 1.101.63-123 (2026/12/10)
 
 * Brave 1.101.63
