@@ -1,21 +1,26 @@
-//go:generate go install -v github.com/kevinburke/go-bindata/v4/go-bindata
-//go:generate go-bindata -prefix res/ -pkg assets -o assets/assets.go res/Brave.lnk
-//go:generate go install -v github.com/josephspurrier/goversioninfo/cmd/goversioninfo
 package main
 
+//go:generate go tool goversioninfo -icon=res/papp.ico -manifest=res/papp.manifest
+
 import (
+	_ "embed"
 	"fmt"
+	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 
-	"github.com/portapps/brave-portable/assets"
 	"github.com/portapps/portapps/v3"
+	"github.com/portapps/portapps/v3/pkg/files"
 	"github.com/portapps/portapps/v3/pkg/log"
+	"github.com/portapps/portapps/v3/pkg/mutex"
 	"github.com/portapps/portapps/v3/pkg/registry"
 	"github.com/portapps/portapps/v3/pkg/shortcut"
-	"github.com/portapps/portapps/v3/pkg/utl"
+	"github.com/portapps/portapps/v3/pkg/win"
+	winregistry "golang.org/x/sys/windows/registry"
 )
+
+//go:embed res/Brave.lnk
+var defaultShortcut []byte
 
 type config struct {
 	Cleanup bool `yaml:"cleanup" mapstructure:"cleanup"`
@@ -41,7 +46,33 @@ func init() {
 }
 
 func main() {
-	utl.CreateFolder(app.DataPath)
+	if len(os.Args) > 1 && os.Args[1] == "register-browser" {
+		if len(os.Args) != 2 {
+			app.FatalBox(fmt.Errorf("Usage: %s register-browser", filepath.Base(os.Args[0])))
+			return
+		}
+		if err := registerBrowser(); err != nil {
+			app.FatalBox(err)
+			return
+		}
+		if _, err := win.MsgBox(
+			"Brave Portable",
+			"Browser registered for the current user. Select Brave Portable for HTTP and HTTPS in Windows Settings > Apps > Default apps.",
+			win.MsgBoxBtnOk|win.MsgBoxIconInformation); err != nil {
+			log.Error().Err(err).Msg("Cannot display registration confirmation")
+		}
+		return
+	}
+
+	args, err := launchArgs(os.Args[1:])
+	if err != nil {
+		app.FatalBox(err)
+		return
+	}
+
+	if err := os.MkdirAll(app.DataPath, 0o755); err != nil {
+		log.Fatal().Err(err).Msg("Cannot create data path")
+	}
 	app.Process = filepath.Join(app.AppPath, "brave.exe")
 	app.Args = []string{
 		"--user-data-dir=" + app.DataPath,
@@ -54,22 +85,31 @@ func main() {
 		"--update-feed-url=" + fmt.Sprintf("https://raw.githubusercontent.com/uidterry/brave-portable/refs/tags/v%s-%s/res/appcast.xml", app.Info.Version, app.Info.Release),
 	}
 
+	// Only the first wrapper owns registry imports, exports and cleanup.
+	mu, err := mutex.Create(app.ID)
+	if err != nil {
+		if len(args) > 0 {
+			log.Info().Msg("Forwarding arguments to the running instance")
+			app.Launch(args)
+		} else {
+			app.ErrorBoxLog("Other instance detected. Brave Portable is already running.")
+		}
+		return
+	}
+	defer mutex.Release(mu)
+
 	// Cleanup on exit
 	if cfg.Cleanup {
 		defer func() {
-			utl.Cleanup([]string{
-				path.Join(os.Getenv("APPDATA"), "BraveSoftware"),
-				path.Join(os.Getenv("LOCALAPPDATA"), "BraveSoftware"),
-			})
+			files.Cleanup(
+				filepath.Join(os.Getenv("APPDATA"), "BraveSoftware"),
+				filepath.Join(os.Getenv("LOCALAPPDATA"), "BraveSoftware"),
+			)
 		}()
 	}
 
 	// Copy default shortcut
-	shortcutPath := path.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Brave Portable.lnk")
-	defaultShortcut, err := assets.Asset("Brave.lnk")
-	if err != nil {
-		log.Error().Err(err).Msg("Cannot load asset Brave.lnk")
-	}
+	shortcutPath := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Brave Portable.lnk")
 	err = os.WriteFile(shortcutPath, defaultShortcut, 0644)
 	if err != nil {
 		log.Error().Err(err).Msg("Cannot write default shortcut")
@@ -94,7 +134,10 @@ func main() {
 	}()
 
 	// Registry keys
-	regsPath := utl.CreateFolder(app.RootPath, "reg")
+	regsPath := filepath.Join(app.RootPath, "reg")
+	if err := os.MkdirAll(regsPath, 0o755); err != nil {
+		log.Fatal().Err(err).Msg("Cannot create registry path")
+	}
 	bsRegKey := registry.Key{
 		Key:  `HKCU\SOFTWARE\BraveSoftware`,
 		Arch: "32",
@@ -129,5 +172,59 @@ func main() {
 	}()
 
 	defer app.Close()
-	app.Launch(os.Args[1:])
+	app.Launch(args)
+}
+
+// launchArgs keeps Windows URL associations separate from Brave's CLI. Reject
+// extra arguments so an external URL cannot inject browser command-line flags.
+func launchArgs(args []string) ([]string, error) {
+	if len(args) == 0 || args[0] != "--open-url" {
+		return args, nil
+	}
+	if len(args) != 2 {
+		return nil, fmt.Errorf("--open-url requires exactly one HTTP or HTTPS URL")
+	}
+	u, err := url.Parse(args[1])
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("--open-url requires an absolute HTTP or HTTPS URL")
+	}
+	return []string{args[1]}, nil
+}
+
+// registerBrowser makes this wrapper available in Windows Default apps without
+// changing the user's defaults or starting Brave.
+func registerBrowser() error {
+	wrapper, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	const progID = `Software\Classes\Portapps.Brave.Url`
+	const capabilities = `Software\Portapps\Brave\Capabilities`
+	entries := []struct {
+		path  string
+		name  string
+		value string
+	}{
+		{progID, "", "Brave Portable URL"},
+		{progID, "URL Protocol", ""},
+		{progID + `\DefaultIcon`, "", fmt.Sprintf(`"%s",0`, wrapper)},
+		{progID + `\shell\open\command`, "", fmt.Sprintf(`"%s" --open-url "%%1"`, wrapper)},
+		{capabilities, "ApplicationName", "Brave Portable"},
+		{capabilities, "ApplicationDescription", "Brave via the Portapps portable wrapper"},
+		{capabilities + `\URLAssociations`, "http", "Portapps.Brave.Url"},
+		{capabilities + `\URLAssociations`, "https", "Portapps.Brave.Url"},
+		{`Software\RegisteredApplications`, "Brave Portable", capabilities},
+	}
+	for _, entry := range entries {
+		key, _, err := winregistry.CreateKey(winregistry.CURRENT_USER, entry.path, winregistry.SET_VALUE)
+		if err != nil {
+			return fmt.Errorf("Cannot create registry key %s: %w", entry.path, err)
+		}
+		err = key.SetStringValue(entry.name, entry.value)
+		key.Close()
+		if err != nil {
+			return fmt.Errorf("Cannot set registry value %s\\%s: %w", entry.path, entry.name, err)
+		}
+	}
+	return nil
 }
